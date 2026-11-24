@@ -25,6 +25,7 @@ import shutil
 import subprocess
 import urllib.parse
 import time
+import base64
 
 # ---------------------------------------------------------
 # Chromium & Qt Optimization Flags
@@ -49,15 +50,17 @@ os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = f"{existing_flags} {optimizations}".s
 try:
     from PyQt6.QtCore import (
         Qt, QUrl, QSize, QPoint, QDir, QStandardPaths,
-        pyqtSlot, QByteArray
+        pyqtSlot, QByteArray, QBuffer, QIODevice, QEvent
     )
     from PyQt6.QtWidgets import (
         QApplication, QMainWindow, QSystemTrayIcon,
-        QMenu, QMessageBox, QProgressBar, QVBoxLayout, QWidget
+        QMenu, QMessageBox, QProgressBar, QVBoxLayout, QWidget,
+        QFileDialog
     )
     from PyQt6.QtGui import (
         QIcon, QPixmap, QPainter, QColor, QFont,
-        QAction, QKeySequence, QShortcut, QDesktopServices
+        QAction, QKeySequence, QShortcut, QDesktopServices,
+        QPalette, QImage
     )
     from PyQt6.QtNetwork import QLocalServer, QLocalSocket
     from PyQt6.QtWebEngineCore import (
@@ -152,6 +155,327 @@ def get_base_icon() -> QIcon:
     pix = QPixmap()
     pix.loadFromData(OFFICIAL_SVG_DATA, "SVG")
     return QIcon(pix)
+
+# ---------------------------------------------------------
+# High-Contrast WhatsApp Dark Theme & Dialog Styling
+# ---------------------------------------------------------
+DARK_DIALOG_STYLESHEET = """
+QDialog, QFileDialog {
+    background-color: #111b21;
+    color: #e9edef;
+    font-size: 13px;
+}
+QFileDialog QLabel, QDialog QLabel {
+    color: #e9edef;
+    font-size: 13px;
+}
+QFileDialog QTreeView, QFileDialog QListView {
+    background-color: #111b21;
+    color: #e9edef;
+    border: 1px solid #202c33;
+    border-radius: 4px;
+    selection-background-color: #00a884;
+    selection-color: #ffffff;
+    alternate-background-color: #182229;
+    padding: 4px;
+}
+QFileDialog QTreeView::item:hover, QFileDialog QListView::item:hover {
+    background-color: #202c33;
+    color: #ffffff;
+}
+QFileDialog QTreeView::item:selected, QFileDialog QListView::item:selected {
+    background-color: #00a884;
+    color: #ffffff;
+}
+QFileDialog QHeaderView::section {
+    background-color: #202c33;
+    color: #8696a0;
+    padding: 5px;
+    border: 1px solid #2a3942;
+    font-weight: bold;
+}
+QFileDialog QLineEdit {
+    background-color: #202c33;
+    color: #e9edef;
+    border: 1px solid #2a3942;
+    border-radius: 6px;
+    padding: 6px 10px;
+    selection-background-color: #00a884;
+    selection-color: #ffffff;
+}
+QFileDialog QLineEdit:focus {
+    border: 1px solid #00a884;
+}
+QFileDialog QComboBox {
+    background-color: #202c33;
+    color: #e9edef;
+    border: 1px solid #2a3942;
+    border-radius: 6px;
+    padding: 5px 10px;
+}
+QFileDialog QComboBox:hover {
+    border: 1px solid #374248;
+}
+QFileDialog QComboBox QAbstractItemView {
+    background-color: #111b21;
+    color: #e9edef;
+    selection-background-color: #00a884;
+    selection-color: #ffffff;
+    border: 1px solid #2a3942;
+}
+QFileDialog QPushButton, QDialog QPushButton {
+    background-color: #202c33;
+    color: #e9edef;
+    border: 1px solid #374248;
+    border-radius: 6px;
+    padding: 7px 18px;
+    min-width: 75px;
+    font-weight: 600;
+}
+QFileDialog QPushButton:hover, QDialog QPushButton:hover {
+    background-color: #00a884;
+    color: #ffffff;
+    border-color: #00a884;
+}
+QFileDialog QPushButton:pressed, QDialog QPushButton:pressed {
+    background-color: #02735b;
+    color: #ffffff;
+}
+QFileDialog QToolButton {
+    background-color: #202c33;
+    color: #e9edef;
+    border: 1px solid #2a3942;
+    border-radius: 6px;
+    padding: 5px;
+    margin: 2px;
+}
+QFileDialog QToolButton:hover {
+    background-color: #2a3942;
+    border-color: #00a884;
+}
+QFileDialog QScrollBar:vertical {
+    background: #111b21;
+    width: 10px;
+    margin: 0px;
+}
+QFileDialog QScrollBar::handle:vertical {
+    background: #374248;
+    min-height: 20px;
+    border-radius: 5px;
+}
+QFileDialog QScrollBar::handle:vertical:hover {
+    background: #00a884;
+}
+QFileDialog QScrollBar::add-line:vertical, QFileDialog QScrollBar::sub-line:vertical {
+    height: 0px;
+}
+QFileDialog QScrollBar:horizontal {
+    background: #111b21;
+    height: 10px;
+    margin: 0px;
+}
+QFileDialog QScrollBar::handle:horizontal {
+    background: #374248;
+    min-width: 20px;
+    border-radius: 5px;
+}
+QFileDialog QScrollBar::handle:horizontal:hover {
+    background: #00a884;
+}
+QFileDialog QScrollBar::add-line:horizontal, QFileDialog QScrollBar::sub-line:horizontal {
+    width: 0px;
+}
+QMenu {
+    background-color: #202c33;
+    color: #e9edef;
+    border: 1px solid #2a3942;
+    border-radius: 8px;
+    padding: 5px;
+}
+QMenu::item {
+    padding: 6px 24px 6px 12px;
+    border-radius: 4px;
+}
+QMenu::item:selected {
+    background-color: #00a884;
+    color: #ffffff;
+}
+QMenu::separator {
+    height: 1px;
+    background: #2a3942;
+    margin: 4px 6px;
+}
+"""
+
+def apply_dark_theme(app: QApplication):
+    """Enforces high-contrast WhatsApp Dark Theme palette application-wide"""
+    palette = QPalette()
+    palette.setColor(QPalette.ColorRole.Window, QColor("#111b21"))
+    palette.setColor(QPalette.ColorRole.WindowText, QColor("#e9edef"))
+    palette.setColor(QPalette.ColorRole.Base, QColor("#111b21"))
+    palette.setColor(QPalette.ColorRole.AlternateBase, QColor("#182229"))
+    palette.setColor(QPalette.ColorRole.ToolTipBase, QColor("#202c33"))
+    palette.setColor(QPalette.ColorRole.ToolTipText, QColor("#e9edef"))
+    palette.setColor(QPalette.ColorRole.Text, QColor("#e9edef"))
+    palette.setColor(QPalette.ColorRole.Button, QColor("#202c33"))
+    palette.setColor(QPalette.ColorRole.ButtonText, QColor("#e9edef"))
+    palette.setColor(QPalette.ColorRole.BrightText, QColor("#ffffff"))
+    palette.setColor(QPalette.ColorRole.Link, QColor("#53bdeb"))
+    palette.setColor(QPalette.ColorRole.Highlight, QColor("#00a884"))
+    palette.setColor(QPalette.ColorRole.HighlightedText, QColor("#ffffff"))
+    app.setPalette(palette)
+
+# ---------------------------------------------------------
+# Clipboard Image Extraction & Web Injection
+# ---------------------------------------------------------
+def extract_clipboard_image():
+    """
+    Extracts raw image bytes, MIME type, and suggested filename from:
+    1. Local files copied in file managers (Nautilus, Dolphin, Thunar)
+    2. Native Qt clipboard (direct image/png MIME or QImage)
+    3. Wayland wl-paste (wl-paste -t image/png / image/jpeg)
+    Returns (raw_bytes, mime_type, filename) or (None, None, None).
+    """
+    cb = QApplication.clipboard()
+    mime = cb.mimeData()
+    if mime:
+        # 1. Copied local image files from file manager
+        if mime.hasUrls():
+            for url in mime.urls():
+                if url.isLocalFile():
+                    path = url.toLocalFile()
+                    if os.path.isfile(path):
+                        ext = os.path.splitext(path)[1].lower()
+                        mime_map = {
+                            '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
+                            '.webp': 'image/webp', '.gif': 'image/gif', '.bmp': 'image/bmp',
+                            '.svg': 'image/svg+xml'
+                        }
+                        if ext in mime_map:
+                            try:
+                                with open(path, 'rb') as f:
+                                    data = f.read()
+                                if data:
+                                    return data, mime_map[ext], os.path.basename(path)
+                            except Exception:
+                                pass
+
+        # 2. Direct PNG MIME payload
+        if "image/png" in mime.formats():
+            raw = bytes(mime.data("image/png"))
+            if raw and len(raw) > 0:
+                return raw, "image/png", "pasted_image.png"
+
+        # 3. Direct JPEG MIME payload
+        if "image/jpeg" in mime.formats():
+            raw = bytes(mime.data("image/jpeg"))
+            if raw and len(raw) > 0:
+                return raw, "image/jpeg", "pasted_image.jpg"
+
+        # 4. Qt QImage payload
+        if mime.hasImage():
+            qimg = cb.image()
+            if not qimg.isNull():
+                ba = QByteArray()
+                buf = QBuffer(ba)
+                buf.open(QIODevice.OpenModeFlag.WriteOnly)
+                qimg.save(buf, "PNG")
+                raw = bytes(ba)
+                if raw and len(raw) > 0:
+                    return raw, "image/png", "pasted_image.png"
+
+    # 5. Wayland native wl-paste fallback
+    if shutil.which("wl-paste"):
+        try:
+            types = subprocess.check_output(
+                ["wl-paste", "-l"],
+                stderr=subprocess.DEVNULL,
+                timeout=0.4
+            ).decode("utf-8", errors="ignore").splitlines()
+
+            for t in ["image/png", "image/jpeg", "image/webp"]:
+                if t in types:
+                    raw = subprocess.check_output(
+                        ["wl-paste", "-t", t],
+                        stderr=subprocess.DEVNULL,
+                        timeout=0.8
+                    )
+                    if raw and len(raw) > 0:
+                        ext = t.split("/")[1]
+                        return raw, t, f"pasted_image.{ext}"
+        except Exception:
+            pass
+
+    return None, None, None
+
+def inject_image_to_web(web_page: QWebEnginePage, raw_bytes: bytes, mime_type: str, filename: str):
+    """Programmatically injects image file into WhatsApp Web's DOM paste handler & file inputs"""
+    b64_str = base64.b64encode(raw_bytes).decode("ascii")
+    safe_name = re.sub(r'[^a-zA-Z0-9_.-]', '_', filename) or "image.png"
+    safe_mime = mime_type if mime_type in ("image/png", "image/jpeg", "image/webp", "image/gif") else "image/png"
+
+    js_code = f"""
+    (function() {{
+        try {{
+            const b64 = "{b64_str}";
+            const mime = "{safe_mime}";
+            const fname = "{safe_name}";
+
+            const binStr = atob(b64);
+            const len = binStr.length;
+            const bytes = new Uint8Array(len);
+            for (let i = 0; i < len; i++) {{
+                bytes[i] = binStr.charCodeAt(i);
+            }}
+            const blob = new Blob([bytes], {{ type: mime }});
+            const file = new File([blob], fname, {{ type: mime, lastModified: Date.now() }});
+
+            const dt = new DataTransfer();
+            dt.items.add(file);
+
+            // Target active element or message compose field
+            let target = document.querySelector('footer div[contenteditable="true"]') ||
+                         document.querySelector('div[contenteditable="true"][data-tab="10"]') ||
+                         document.activeElement ||
+                         document.body;
+
+            const pasteEvt = new ClipboardEvent('paste', {{
+                bubbles: true,
+                cancelable: true,
+                composed: true,
+                clipboardData: dt
+            }});
+            target.dispatchEvent(pasteEvt);
+
+            // Backup trigger: if preview doesn't appear, route via file input or drag-drop
+            setTimeout(() => {{
+                const previewOpen = document.querySelector('span[data-icon="send"]') ||
+                                    document.querySelector('div[aria-label="Send"]') ||
+                                    document.querySelector('div[role="dialog"]');
+                if (!previewOpen) {{
+                    const fileInput = document.querySelector("input[type='file'][accept*='image']") ||
+                                      document.querySelector("input[type='file']");
+                    if (fileInput) {{
+                        try {{
+                            fileInput.files = dt.files;
+                            fileInput.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                            return;
+                        }} catch (e) {{}}
+                    }}
+                    const dropZone = document.querySelector("#main") || document.querySelector("footer") || document.body;
+                    if (dropZone) {{
+                        dropZone.dispatchEvent(new DragEvent('dragenter', {{ dataTransfer: dt, bubbles: true }}));
+                        dropZone.dispatchEvent(new DragEvent('dragover', {{ dataTransfer: dt, bubbles: true }}));
+                        dropZone.dispatchEvent(new DragEvent('drop', {{ dataTransfer: dt, bubbles: true }}));
+                    }}
+                }}
+            }}, 120);
+        }} catch (err) {{
+            console.error("[WhatsApp Lite] Image paste injection failed:", err);
+        }}
+    }})();
+    """
+    web_page.runJavaScript(js_code)
 
 # ---------------------------------------------------------
 # External URL Dispatcher (Wayland & Linux Native)
@@ -299,6 +623,63 @@ class WhatsAppWebPage(QWebEnginePage):
     def createWindow(self, window_type):
         return ExternalLinkPage(self.profile(), self)
 
+    def chooseFiles(self, mode: QWebEnginePage.FileSelectionMode, oldFiles: list[str], acceptedMimeTypes: list[str]) -> list[str]:
+        """Custom WhatsApp dark theme file chooser dialog with crisp, high-contrast UI"""
+        start_dir = getattr(self, "_last_upload_dir", None)
+        if not start_dir or not os.path.exists(start_dir):
+            start_dir = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DownloadLocation) or os.path.expanduser("~")
+
+        mime_types = [m.lower() for m in acceptedMimeTypes if m]
+        is_media = any("image" in m or "video" in m for m in mime_types)
+        is_docs = any("pdf" in m or "document" in m or "text" in m or "sheet" in m for m in mime_types)
+
+        if is_media:
+            caption = "Select Photo or Video to Send - WhatsApp"
+            filters = [
+                "Photos & Videos (*.png *.jpg *.jpeg *.gif *.webp *.bmp *.mp4 *.mkv *.mov *.avi *.3gp *.webm)",
+                "Images (*.png *.jpg *.jpeg *.gif *.webp *.bmp *.svg)",
+                "Videos (*.mp4 *.mkv *.mov *.avi *.3gp *.webm)",
+                "All Files (*)"
+            ]
+        elif is_docs:
+            caption = "Select Document to Send - WhatsApp"
+            filters = [
+                "Documents (*.pdf *.doc *.docx *.txt *.xlsx *.pptx *.csv *.zip *.tar.gz *.7z)",
+                "All Files (*)"
+            ]
+        else:
+            caption = "Select File to Send - WhatsApp"
+            filters = [
+                "All Files (*)",
+                "Photos & Videos (*.png *.jpg *.jpeg *.gif *.webp *.bmp *.mp4 *.mkv *.mov)",
+                "Documents (*.pdf *.doc *.docx *.txt *.xlsx *.pptx *.zip)"
+            ]
+
+        filter_str = ";;".join(filters)
+
+        parent = self.parent() if hasattr(self, 'parent') and self.parent() else None
+        dialog = QFileDialog(parent, caption, start_dir)
+        dialog.setOption(QFileDialog.Option.DontUseNativeDialog, True)
+        dialog.setStyleSheet(DARK_DIALOG_STYLESHEET)
+
+        if mode == QWebEnginePage.FileSelectionMode.FileSelectOpenMultiple:
+            dialog.setFileMode(QFileDialog.FileMode.ExistingFiles)
+        elif mode == QWebEnginePage.FileSelectionMode.FileSelectUploadFolder:
+            dialog.setFileMode(QFileDialog.FileMode.Directory)
+        elif mode == QWebEnginePage.FileSelectionMode.FileSelectSave:
+            dialog.setAcceptMode(QFileDialog.AcceptMode.AcceptSave)
+        else:
+            dialog.setFileMode(QFileDialog.FileMode.ExistingFile)
+
+        dialog.setNameFilter(filter_str)
+
+        if dialog.exec() == QFileDialog.DialogCode.Accepted:
+            selected = dialog.selectedFiles()
+            if selected:
+                self._last_upload_dir = os.path.dirname(selected[0])
+                return selected
+        return []
+
     def javaScriptConsoleMessage(self, level, message, line_number, source_id):
         pass
 
@@ -415,6 +796,13 @@ class WhatsAppWindow(QMainWindow):
         self.web_view.setPage(self.web_page)
         self.web_view.setStyleSheet("background-color: #111b21;")
         layout.addWidget(self.web_view)
+
+        # Global event filter for clipboard image pasting
+        self.app.installEventFilter(self)
+
+        # Custom high-contrast context menu for web view
+        self.web_view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.web_view.customContextMenuRequested.connect(self.show_context_menu)
 
         self.setCentralWidget(container)
 
@@ -630,6 +1018,84 @@ class WhatsAppWindow(QMainWindow):
         self.setWindowIcon(badged_icon)
         self.tray_icon.setToolTip(f"WhatsApp Lite - {unread} unread messages")
 
+    def eventFilter(self, watched, event):
+        """Global key event filter to catch Ctrl+V / Shift+Insert and paste images seamlessly"""
+        if event.type() == QEvent.Type.KeyPress:
+            key = event.key()
+            mod = event.modifiers()
+            is_paste_v = (key == Qt.Key.Key_V and bool(mod & Qt.KeyboardModifier.ControlModifier))
+            is_paste_ins = (key == Qt.Key.Key_Insert and bool(mod & Qt.KeyboardModifier.ShiftModifier))
+            if is_paste_v or is_paste_ins:
+                if self.handle_clipboard_image_paste():
+                    return True # Consumed by our custom image paste handler!
+        return super().eventFilter(watched, event)
+
+    def has_clipboard_image(self) -> bool:
+        """Checks if current clipboard holds any valid image payload or copied image file"""
+        cb = QApplication.clipboard()
+        mime = cb.mimeData()
+        if mime:
+            if mime.hasImage() or any(f.startswith("image/") for f in mime.formats()):
+                return True
+            if mime.hasUrls():
+                for url in mime.urls():
+                    if url.isLocalFile():
+                        ext = os.path.splitext(url.toLocalFile())[1].lower()
+                        if ext in ('.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.svg'):
+                            return True
+        if shutil.which("wl-paste"):
+            try:
+                types = subprocess.check_output(
+                    ["wl-paste", "-l"],
+                    stderr=subprocess.DEVNULL,
+                    timeout=0.3
+                ).decode("utf-8", errors="ignore").splitlines()
+                if any(t.startswith("image/") for t in types):
+                    return True
+            except Exception:
+                pass
+        return False
+
+    def handle_clipboard_image_paste(self) -> bool:
+        """Extracts clipboard image data and injects it into WhatsApp Web"""
+        data, mime, fname = extract_clipboard_image()
+        if data and mime and fname:
+            inject_image_to_web(self.web_page, data, mime, fname)
+            return True
+        return False
+
+    def show_context_menu(self, pos):
+        """Custom high-contrast WhatsApp dark theme context menu"""
+        menu = QMenu(self)
+        menu.setStyleSheet(DARK_DIALOG_STYLESHEET)
+
+        has_img = self.has_clipboard_image()
+        if has_img:
+            paste_img_act = menu.addAction("📋 Paste Image")
+            paste_img_act.triggered.connect(self.handle_clipboard_image_paste)
+            menu.addSeparator()
+
+        page = self.web_page
+        act_copy = page.action(QWebEnginePage.WebAction.Copy)
+        act_paste = page.action(QWebEnginePage.WebAction.Paste)
+        act_cut = page.action(QWebEnginePage.WebAction.Cut)
+        act_select_all = page.action(QWebEnginePage.WebAction.SelectAll)
+
+        if act_cut.isEnabled():
+            menu.addAction(act_cut)
+        if act_copy.isEnabled():
+            menu.addAction(act_copy)
+        if act_paste.isEnabled() and not has_img:
+            menu.addAction(act_paste)
+        if act_select_all.isEnabled():
+            menu.addAction(act_select_all)
+
+        menu.addSeparator()
+        reload_act = menu.addAction("🔄 Reload Page (Ctrl+R)")
+        reload_act.triggered.connect(self.reload_page)
+
+        menu.exec(self.web_view.mapToGlobal(pos))
+
     def closeEvent(self, event):
         if self.is_quitting:
             event.accept()
@@ -651,6 +1117,7 @@ class WhatsAppWindow(QMainWindow):
 # ---------------------------------------------------------
 def main():
     app = QApplication(sys.argv)
+    apply_dark_theme(app)
     app.setApplicationName(APP_NAME)
     app.setDesktopFileName(APP_NAME)
     app.setApplicationDisplayName(APP_DISPLAY_NAME)
