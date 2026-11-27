@@ -65,7 +65,8 @@ try:
     from PyQt6.QtNetwork import QLocalServer, QLocalSocket
     from PyQt6.QtWebEngineCore import (
         QWebEngineProfile, QWebEnginePage, QWebEngineSettings,
-        QWebEngineDownloadRequest, QWebEngineScript
+        QWebEngineDownloadRequest, QWebEngineScript,
+        QWebEngineContextMenuRequest
     )
     from PyQt6.QtWebEngineWidgets import QWebEngineView
 except ImportError as e:
@@ -764,6 +765,62 @@ class WhatsAppWindow(QMainWindow):
         link_script.setRunsOnSubFrames(True)
         self.profile.scripts().insert(link_script)
 
+        # Inject contextmenu tracker to capture images/canvases under right-click
+        img_script = QWebEngineScript()
+        img_script.setName("image_context_tracker")
+        img_script.setSourceCode("""
+        (function() {
+            window.__wa_last_context_image_b64 = null;
+            window.__wa_last_context_image_url = null;
+
+            document.addEventListener('contextmenu', function(e) {
+                window.__wa_last_context_image_b64 = null;
+                window.__wa_last_context_image_url = null;
+
+                const x = e.clientX;
+                const y = e.clientY;
+                const elements = document.elementsFromPoint ? document.elementsFromPoint(x, y) : [e.target];
+
+                for (let el of elements) {
+                    if (!el) continue;
+
+                    let targetImg = null;
+                    if (el.tagName === 'IMG') {
+                        targetImg = el;
+                    } else if (el.tagName === 'CANVAS') {
+                        try {
+                            window.__wa_last_context_image_b64 = el.toDataURL('image/png').split(',')[1];
+                            window.__wa_last_context_image_url = "canvas";
+                            break;
+                        } catch (err) {}
+                    } else {
+                        const childImg = el.querySelector('img');
+                        if (childImg) {
+                            targetImg = childImg;
+                        }
+                    }
+
+                    if (targetImg) {
+                        window.__wa_last_context_image_url = targetImg.src || "";
+                        try {
+                            const canvas = document.createElement('canvas');
+                            canvas.width = targetImg.naturalWidth || targetImg.width || 300;
+                            canvas.height = targetImg.naturalHeight || targetImg.height || 300;
+                            const ctx = canvas.getContext('2d');
+                            ctx.drawImage(targetImg, 0, 0);
+                            window.__wa_last_context_image_b64 = canvas.toDataURL('image/png').split(',')[1];
+                        } catch (err) {}
+                        break;
+                    }
+                }
+            }, true);
+        })();
+        """)
+        img_script.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentReady)
+        img_script.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
+        img_script.setRunsOnSubFrames(True)
+        self.profile.scripts().insert(img_script)
+
         # Desktop notification presenter
         if hasattr(self.profile, 'setNotificationPresenter'):
             self.profile.setNotificationPresenter(self.handle_web_notification)
@@ -1064,33 +1121,157 @@ class WhatsAppWindow(QMainWindow):
             return True
         return False
 
+    def copy_image_from_context(self):
+        """Copies the right-clicked image to system clipboard via native WebAction + JS canvas fallback"""
+        # 1. Trigger Chromium native action
+        self.web_page.triggerAction(QWebEnginePage.WebAction.CopyImageToClipboard)
+
+        # 2. Extract binary PNG via JavaScript from the canvas/image element to guarantee full data on Wayland
+        js = """
+        (function() {
+            try {
+                if (window.__wa_last_context_image_b64) {
+                    return window.__wa_last_context_image_b64;
+                }
+            } catch (e) {}
+            return null;
+        })();
+        """
+        def on_extracted(b64_str):
+            if b64_str and len(b64_str) > 20:
+                try:
+                    raw_bytes = base64.b64decode(b64_str)
+                    qimg = QImage.fromData(raw_bytes)
+                    if not qimg.isNull():
+                        QApplication.clipboard().setImage(qimg)
+                        if shutil.which("wl-copy"):
+                            try:
+                                p = subprocess.Popen(
+                                    ["wl-copy", "-t", "image/png"],
+                                    stdin=subprocess.PIPE,
+                                    stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL
+                                )
+                                p.communicate(raw_bytes, timeout=1.0)
+                            except Exception:
+                                pass
+                except Exception as err:
+                    print(f"[!] Error setting extracted image to clipboard: {err}")
+
+        self.web_page.runJavaScript(js, on_extracted)
+        self.send_system_notification("Image Copied", "Image copied to clipboard", urgency="low")
+
+    def save_image_from_context(self):
+        """Saves the right-clicked image directly to Downloads"""
+        self.web_page.triggerAction(QWebEnginePage.WebAction.DownloadImageToDisk)
+
+        js = """
+        (function() {
+            try {
+                if (window.__wa_last_context_image_b64) {
+                    return window.__wa_last_context_image_b64;
+                }
+            } catch (e) {}
+            return null;
+        })();
+        """
+        def on_save(b64_str):
+            if b64_str and len(b64_str) > 20:
+                try:
+                    raw_bytes = base64.b64decode(b64_str)
+                    download_dir = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DownloadLocation) or os.path.expanduser("~/Downloads")
+                    os.makedirs(download_dir, exist_ok=True)
+                    fname = f"whatsapp-image-{int(time.time())}.png"
+                    filepath = os.path.join(download_dir, fname)
+                    with open(filepath, "wb") as f:
+                        f.write(raw_bytes)
+                    self.send_system_notification("Image Saved", f"Saved {fname} to Downloads", urgency="normal")
+                except Exception as err:
+                    print(f"[!] Error saving image: {err}")
+
+        self.web_page.runJavaScript(js, on_save)
+
+    def copy_image_address_from_context(self):
+        """Copies the image URL to system clipboard"""
+        self.web_page.triggerAction(QWebEnginePage.WebAction.CopyImageUrlToClipboard)
+        js = "window.__wa_last_context_image_url || ''"
+        def on_url(url_str):
+            if url_str:
+                QApplication.clipboard().setText(url_str)
+                if shutil.which("wl-copy"):
+                    try:
+                        subprocess.run(["wl-copy"], input=url_str.encode("utf-8"), timeout=0.8)
+                    except Exception:
+                        pass
+        self.web_page.runJavaScript(js, on_url)
+
     def show_context_menu(self, pos):
-        """Custom high-contrast WhatsApp dark theme context menu"""
-        menu = QMenu(self)
-        menu.setStyleSheet(DARK_DIALOG_STYLESHEET)
-
-        has_img = self.has_clipboard_image()
-        if has_img:
-            paste_img_act = menu.addAction("📋 Paste Image")
-            paste_img_act.triggered.connect(self.handle_clipboard_image_paste)
-            menu.addSeparator()
-
+        """Custom high-contrast WhatsApp dark theme context menu with image copying support"""
+        req = self.web_view.lastContextMenuRequest()
         page = self.web_page
+
+        act_copy_img = page.action(QWebEnginePage.WebAction.CopyImageToClipboard)
+        act_save_img = page.action(QWebEnginePage.WebAction.DownloadImageToDisk)
+        act_copy_img_url = page.action(QWebEnginePage.WebAction.CopyImageUrlToClipboard)
+
         act_copy = page.action(QWebEnginePage.WebAction.Copy)
         act_paste = page.action(QWebEnginePage.WebAction.Paste)
         act_cut = page.action(QWebEnginePage.WebAction.Cut)
         act_select_all = page.action(QWebEnginePage.WebAction.SelectAll)
 
+        is_image = False
+        if req:
+            media_type = req.mediaType()
+            media_url = req.mediaUrl()
+            if media_type in (
+                QWebEngineContextMenuRequest.MediaType.MediaTypeImage,
+                QWebEngineContextMenuRequest.MediaType.MediaTypeCanvas
+            ) or (media_url.isValid() and not media_url.isEmpty()):
+                is_image = True
+
+        if act_copy_img.isEnabled():
+            is_image = True
+
+        menu = QMenu(self)
+        menu.setStyleSheet(DARK_DIALOG_STYLESHEET)
+
+        # 1. Image Actions (if right-clicked on an image)
+        if is_image:
+            copy_img_item = menu.addAction("🖼️ Copy Image")
+            copy_img_item.triggered.connect(self.copy_image_from_context)
+
+            save_img_item = menu.addAction("💾 Save Image to Downloads")
+            save_img_item.triggered.connect(self.save_image_from_context)
+
+            copy_url_item = menu.addAction("🔗 Copy Image Address")
+            copy_url_item.triggered.connect(self.copy_image_address_from_context)
+
+            menu.addSeparator()
+
+        # 2. Text / Clipboard Actions
+        has_clipboard_img = self.has_clipboard_image()
+        if has_clipboard_img:
+            paste_img_act = menu.addAction("📋 Paste Image")
+            paste_img_act.triggered.connect(self.handle_clipboard_image_paste)
+            menu.addSeparator()
+
         if act_cut.isEnabled():
             menu.addAction(act_cut)
         if act_copy.isEnabled():
             menu.addAction(act_copy)
-        if act_paste.isEnabled() and not has_img:
+        if act_paste.isEnabled() and not has_clipboard_img:
             menu.addAction(act_paste)
         if act_select_all.isEnabled():
             menu.addAction(act_select_all)
 
-        menu.addSeparator()
+        # 3. Fallback: if Chromium hit-test didn't detect an image (e.g. transparent overlay div),
+        # but user right-clicked outside a text selection or input box, offer "Copy Image"
+        if not is_image and not act_copy.isEnabled() and not act_cut.isEnabled() and not (req and req.isContentEditable()):
+            fallback_copy_img = menu.addAction("🖼️ Copy Image")
+            fallback_copy_img.triggered.connect(self.copy_image_from_context)
+            menu.addSeparator()
+
+        # 4. Navigation Actions
         reload_act = menu.addAction("🔄 Reload Page (Ctrl+R)")
         reload_act.triggered.connect(self.reload_page)
 
